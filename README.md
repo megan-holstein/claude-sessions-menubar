@@ -24,9 +24,9 @@ The marks describe what *you* have to do, loudest first. The menu bar shows one 
 | Mark | Text | Meaning |
 |---|---|---|
 | 🔴 | needs your answer | **Act now.** A permission prompt, a question dialog or a plan approval is blocking the session. |
-| 🟡 | said it's waiting, nothing is running; or `…, silent 1h05m` | **Go look.** The session may be stuck. Either its last reply ended with a wait line while nothing is alive, or it has had no hook event for an hour with no shell command running. See "Stuck sessions". |
+| 🟡 | was waiting, nothing woke it; or `…, silent 1h05m` | **Go look.** The session may be stuck. Either it ended its turn to wait on work that has since ended and nothing started a new turn, or it has had no hook event for an hour with no shell command running. See "Stuck sessions". |
 | 🟢 | finished | **Your turn.** The main loop finished, no subagent is live, no background task is running and no wakeup is scheduled. |
-| ⏳ | working, or waiting on … | **Nothing to do yet.** Either the main loop is working (with live subagents the text reads `working · N subagents`), or the main loop finished but subagents, background tasks or scheduled wakeups are still pending (`waiting on 2 subagents`, `waiting on 1 background task`, `waiting on 1 scheduled wakeup` or `waiting on 1 subagent, 2 background tasks`, in that order). Both share one mark and one count because neither asks anything of you; the row text says which it is. |
+| ⏳ | working, or waiting on … | **Nothing to do yet.** Either the main loop is working (with live subagents the text reads `working · N subagents`), or the main loop finished but subagents, background tasks or scheduled wakeups are still pending (`waiting on 2 subagents`, `waiting on 1 background task`, `waiting on 1 scheduled wakeup` or `waiting on 1 subagent, 2 background tasks`, in that order). Both share one mark and one count because neither asks anything of you; the row text says which it is. A session whose pending work just ended also reads ⏳ for two minutes (`work it was waiting on just ended`) before it can read 🟡. |
 | ⚪ | new, nothing asked yet | The session opened and has not received a prompt. |
 
 With no sessions the title reads `Claude: none`. The dropdown ends with a grey legend of the five marks.
@@ -41,7 +41,7 @@ The plugin derives the mark from the record the hook writes (`main`, `subagents`
 
 A session is 🟡 for one of two reasons, and the title counts it apart from 🟢 and ⏳ so that neither count hides it.
 
-* **It said it is waiting, but nothing is alive.** A session can end its turn to wait on work that then never reports back: a subagent that ended its own turn on a Monitor, say, and was not resumed when the Monitor fired. When a finished session's last main-loop reply ends with one of `WAIT_MARKERS` in the plugin (`🔄 Waiting` by default; edit it to match the wait line your instructions use) while no subagent, background task or scheduled wakeup is pending, the row reads `said it's waiting, nothing is running`. The plugin reads only the tail of that session's transcript, and only for sessions that would otherwise be 🟢.
+* **It was waiting, but nothing woke it.** A session can end its turn to wait on work that then never reports back: a subagent that ended its own turn on a Monitor, say, and was not resumed when the Monitor fired. Claude Code wakes a session when its subagent or background task ends or its scheduled wakeup fires, so a finished session that was waiting, has nothing pending now and has started no new turn was not woken. The plugin checks this without reading what the session said. Each time it sees a finished session with a subagent, a background task or a scheduled wakeup pending, it remembers that session in a small file beside the records, `~/.claude/agent-status/<session_id>.waiting`. The file holds the turn it saw (the record's `stopped_at`, the time the hook saw the last `Stop`) and when it last saw work pending. When the same turn has nothing pending any more, the row reads ⏳ `work it was waiting on just ended` for `WAKE_GRACE` (120 seconds) from the first refresh that saw nothing pending, because the wake arrives a few seconds after the work ends. After that the row reads 🟡 `was waiting, nothing woke it`. A new turn clears the state: a session that is working again, or that finished another turn, no longer matches the remembered one, and work pending again refreshes it. A session that was never seen waiting reads 🟢 `finished`. The plugin deletes the file when the session's record is gone, and reads a missing, unreadable or malformed file as no state.
 * **It has been silent for an hour.** A working session, or a finished one that is waiting only on subagents, with no hook event of any kind for `SILENT_AFTER` (one hour) reads `working, silent 1h05m` or `waiting on 1 subagent, silent 1h05m`. The time comes from the record's `updated_at`, which every hook event moves, a subagent's included, so a session that is really working keeps resetting it.
 
 A running shell command exempts a session from the silence rule. A long foreground command or a background task fires no hook events while it runs, so silence next to a live shell child proves nothing; the plugin applies the rule only when the `claude` process holds no Bash-tool child. For the same reason a session waiting on a background task or a scheduled wakeup is never marked for silence, since the task or the schedule explains it. A 🟡 row says to look, not that the session is dead.
@@ -212,7 +212,7 @@ Two details worth knowing:
   "cwd": "/Users/you/dev/claude-sessions-menubar", "project": "claude-sessions-menubar",
   "state": "subagents", "main": "done", "state_since": 1788813153,
   "last_event": "PreToolUse (general-purpose)",
-  "started_at": 1788813153, "updated_at": 1788813180,
+  "started_at": 1788813153, "updated_at": 1788813180, "stopped_at": 1788813170,
   "agents": {
     "a8bb627f38ba116a4": {"type": "general-purpose", "since": 1788813160, "seen": 1788813180}
   },
@@ -280,6 +280,7 @@ after any change to `hook.sh`, `hook-impl.sh` or the plugin.
 | `install.sh` | Idempotent installer |
 | `uninstall.sh` | Removes hooks, plugin link, and status directory |
 | `~/.claude/agent-status/*.json` | One record per live session |
+| `~/.claude/agent-status/*.waiting` | The plugin's memory of a finished session that was waiting (see "Stuck sessions"), removed with its record |
 
 ## License
 

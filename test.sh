@@ -137,6 +137,17 @@ send '{"session_id":"'"$SID"'","hook_event_name":"Stop","cwd":"'"$CWD"'"}'
 assert_eq "Stop w/ live agent -> state stays subagents" "$(field .state)" "subagents"
 assert_eq "Stop w/ live agent -> main becomes done" "$(field .main)" "done"
 
+# ---- stopped_at: the plugin tells one turn from the next by it ------------
+STOP1="$(field .stopped_at)"
+assert_eq "Stop -> stopped_at recorded as a number" "$(field '.stopped_at | type')" "number"
+send '{"session_id":"'"$SID"'","hook_event_name":"PreToolUse","agent_id":"agentA","agent_type":"general-purpose","tool_name":"Bash","cwd":"'"$CWD"'"}'
+assert_eq "a subagent event leaves stopped_at alone" "$(field .stopped_at)" "$STOP1"
+send '{"session_id":"'"$SID"'","hook_event_name":"UserPromptSubmit","cwd":"'"$CWD"'"}'
+assert_eq "UserPromptSubmit leaves stopped_at alone" "$(field .stopped_at)" "$STOP1"
+sleep 1
+send '{"session_id":"'"$SID"'","hook_event_name":"Stop","cwd":"'"$CWD"'"}'
+assert_eq "the next Stop moves stopped_at on" "$([ "$(field .stopped_at)" -gt "$STOP1" ] && echo later || echo same)" "later"
+
 # ---- PreToolUse with agent_id for an unseen agent --------------------------
 # self-heals the agent into `agents`, but must not touch cwd/project.
 send '{"session_id":"'"$SID"'","hook_event_name":"PreToolUse","agent_id":"agentB","agent_type":"code-reviewer","tool_name":"Bash","cwd":"/tmp/should-not-apply"}'
@@ -260,7 +271,7 @@ assert_eq "subagent AskUserQuestion -> main not moved to needs_input" "$(qfield 
 # Plugin: classify() maps a record (plus background-task count) to a mark
 # ============================================================================
 PY_OUT="$(python3 - "$PLUGIN" <<'PYEOF'
-import importlib.util, subprocess, sys
+import importlib.util, subprocess, sys, time
 
 spec = importlib.util.spec_from_file_location("claude_sessions_plugin", sys.argv[1])
 plugin = importlib.util.module_from_spec(spec)
@@ -350,20 +361,14 @@ for name, r, bg, kw, want in [
         print("FAIL: classify: %s" % name)
         print("      expected %r got %r" % (want, got))
 
-# a finished session whose last reply is the wait line, with nothing live
-WAITING_TEXT = "said it's waiting, nothing is running"
+# schedules and the other live work count as pending
 for name, r, bg, kw, want in [
-    ("done, says waiting, nothing live", rec("done"),                 0, {},                ("stuck", "🟡", WAITING_TEXT)),
-    ("done, says waiting, 1 bg task",    rec("done"),                 1, {},                ("busy", "⏳", "waiting on 1 background task")),
-    ("done, says waiting, 1 subagent",   rec("done", 1, "subagents"), 0, {},                ("busy", "⏳", "waiting on 1 subagent")),
-    ("done, says waiting, 1 scheduled",  rec("done"),                 0, {"scheduled": 1},  ("busy", "⏳", "waiting on 1 scheduled wakeup")),
+    ("done, 1 scheduled",                rec("done"),                 0, {"scheduled": 1},  ("busy", "⏳", "waiting on 1 scheduled wakeup")),
     ("done, 2 scheduled",                rec("done"),                 0, {"scheduled": 2},  ("busy", "⏳", "waiting on 2 scheduled wakeups")),
     ("done, subagent, bg and scheduled", rec("done", 2, "subagents"), 3, {"scheduled": 1},  ("busy", "⏳", "waiting on 2 subagents, 3 background tasks, 1 scheduled wakeup")),
-    ("idle, says waiting",               rec("idle"),                 0, {},                ("new", "⚪", "new, nothing asked yet")),
-    ("working, says waiting",            rec("working"),              0, {},                ("busy", "⏳", "working")),
     ("working ignores scheduled",        rec("working"),              0, {"scheduled": 2},  ("busy", "⏳", "working")),
 ]:
-    got = plugin.classify(r, bg, says_waiting=True, **kw)
+    got = plugin.classify(r, bg, now=NOW, **kw)
     if got == want:
         print("PASS: classify: %s" % name)
     else:
@@ -371,44 +376,198 @@ for name, r, bg, kw, want in [
         print("FAIL: classify: %s" % name)
         print("      expected %r got %r" % (want, got))
 
-# says_waiting reads the last main-loop reply from the transcript
+# a finished session that was waiting: the remembered state decides
 import json, os, tempfile
+def stopped(main, turn, subs=0):
+    r = rec(main, subs, "subagents" if subs else None)
+    r["stopped_at"] = turn
+    return r
+TURN = NOW - 900
+def wstate(idle_ago=None, turn=TURN):
+    st = {"turn": turn, "last_pending": NOW - 30}
+    if idle_ago is not None:
+        st["idle_since"] = NOW - idle_ago
+    return st
+JUST_ENDED = "work it was waiting on just ended"
+WOKE_NOT = "was waiting, nothing woke it"
+for name, r, bg, kw, want in [
+    ("was waiting, still 1 subagent",        stopped("done", TURN, 1), 0, {"wait_state": wstate()},          ("busy", "⏳", "waiting on 1 subagent")),
+    ("was waiting, still 1 bg task",         stopped("done", TURN),    1, {"wait_state": wstate()},          ("busy", "⏳", "waiting on 1 background task")),
+    ("was waiting, still 1 scheduled",       stopped("done", TURN),    0, {"wait_state": wstate(), "scheduled": 1}, ("busy", "⏳", "waiting on 1 scheduled wakeup")),
+    ("was waiting, pending again after idle", stopped("done", TURN),   1, {"wait_state": wstate(idle_ago=500)}, ("busy", "⏳", "waiting on 1 background task")),
+    ("nothing pending, first run",           stopped("done", TURN),    0, {"wait_state": wstate()},          ("busy", "⏳", JUST_ENDED)),
+    ("nothing pending, 10 s in grace",       stopped("done", TURN),    0, {"wait_state": wstate(10)},        ("busy", "⏳", JUST_ENDED)),
+    ("nothing pending, 119 s in grace",      stopped("done", TURN),    0, {"wait_state": wstate(119)},       ("busy", "⏳", JUST_ENDED)),
+    ("nothing pending, grace over (120 s)",  stopped("done", TURN),    0, {"wait_state": wstate(120)},       ("stuck", "🟡", WOKE_NOT)),
+    ("nothing pending, grace over (1 h)",    stopped("done", TURN),    0, {"wait_state": wstate(3600)},      ("stuck", "🟡", WOKE_NOT)),
+    ("new turn ended since, grace over",     stopped("done", TURN + 500), 0, {"wait_state": wstate(3600)},   ("done", "🟢", "finished")),
+    ("new turn running",                     stopped("working", TURN), 0, {"wait_state": wstate(3600)},      ("busy", "⏳", "working")),
+    ("new turn needs you",                   stopped("needs_input", TURN), 0, {"wait_state": wstate(3600)},  ("needs_you", "🔴", "needs your answer")),
+    ("never seen waiting",                   stopped("done", TURN),    0, {},                                ("done", "🟢", "finished")),
+    ("state without a turn matches a record without one", {"state": "done", "main": "done"}, 0, {"wait_state": {"turn": None, "last_pending": NOW - 30, "idle_since": NOW - 500}}, ("stuck", "🟡", WOKE_NOT)),
+    ("idle session ignores state",           stopped("idle", TURN),    0, {"wait_state": wstate(3600)},      ("new", "⚪", "new, nothing asked yet")),
+]:
+    got = plugin.classify(r, bg, now=NOW, **kw)
+    if got == want:
+        print("PASS: classify: %s" % name)
+    else:
+        bad += 1
+        print("FAIL: classify: %s" % name)
+        print("      expected %r got %r" % (want, got))
+
+# next_wait_state: what the plugin keeps after each run
+for name, r, waits, prev, want in [
+    ("finished and waiting, no state yet",  stopped("done", TURN), ["1 subagent"], None,
+        {"turn": TURN, "last_pending": NOW}),
+    ("still waiting, state fresh: unchanged", stopped("done", TURN), ["1 subagent"], wstate(),
+        wstate()),
+    ("still waiting, state old: refreshed",   stopped("done", TURN), ["1 subagent"], {"turn": TURN, "last_pending": NOW - 90},
+        {"turn": TURN, "last_pending": NOW}),
+    ("pending again after idle: idle cleared", stopped("done", TURN), ["1 subagent"], wstate(idle_ago=30),
+        {"turn": TURN, "last_pending": NOW}),
+    ("work ended: idle_since set",            stopped("done", TURN), [], wstate(),
+        {"turn": TURN, "last_pending": NOW - 30, "idle_since": NOW}),
+    ("idle continues: idle_since kept",       stopped("done", TURN), [], wstate(idle_ago=30),
+        {"turn": TURN, "last_pending": NOW - 30, "idle_since": NOW - 30}),
+    ("new turn ended: state dropped",         stopped("done", TURN + 500), [], wstate(30), None),
+    ("new turn ended and waiting: restarted", stopped("done", TURN + 500), ["1 background task"], wstate(30),
+        {"turn": TURN + 500, "last_pending": NOW}),
+    ("working: state dropped",                stopped("working", TURN), [], wstate(30), None),
+    ("never waited: no state",                stopped("done", TURN), [], None, None),
+    ("idle session: no state",                stopped("idle", TURN), ["1 subagent"], None, None),
+]:
+    got = plugin.next_wait_state(r, waits, NOW, prev)
+    if got == want:
+        print("PASS: next_wait_state: %s" % name)
+    else:
+        bad += 1
+        print("FAIL: next_wait_state: %s" % name)
+        print("      expected %r got %r" % (want, got))
+
+# the state file: written beside the records, never fatal
+status = tempfile.mkdtemp()
+real_status = plugin.STATUS_DIR
+plugin.STATUS_DIR = status
+try:
+    def check(name, got, want):
+        global bad
+        if got == want:
+            print("PASS: wait state file: %s" % name)
+        else:
+            bad += 1
+            print("FAIL: wait state file: %s" % name)
+            print("      expected %r got %r" % (want, got))
+    sid = "sess-1"
+    path = os.path.join(status, sid + ".waiting")
+    check("missing file reads as no state", plugin.read_wait_state(sid), None)
+    plugin.write_wait_state(sid, {"turn": 5, "last_pending": 7.5})
+    check("written state reads back", plugin.read_wait_state(sid), {"turn": 5, "last_pending": 7.5})
+    check("state file sits beside the records, not named *.json", os.path.exists(path) and not path.endswith(".json"), True)
+    for label, text in [
+        ("empty file", ""),
+        ("malformed JSON", "{not json"),
+        ("not an object", "[1, 2]"),
+        ("no last_pending", '{"turn": 5}'),
+        ("text last_pending", '{"turn": 5, "last_pending": "soon"}'),
+        ("text turn", '{"turn": "x", "last_pending": 7}'),
+        ("text idle_since", '{"turn": 5, "last_pending": 7, "idle_since": "x"}'),
+    ]:
+        with open(path, "w") as fh:
+            fh.write(text)
+        check("%s reads as no state" % label, plugin.read_wait_state(sid), None)
+    with open(path, "wb") as fh:
+        fh.write(b"\xff\xfe\x00")
+    check("binary garbage reads as no state", plugin.read_wait_state(sid), None)
+    check("an id with a path separator has no file", plugin.read_wait_state("../x"), None)
+    plugin.write_wait_state("../x", {"turn": 1, "last_pending": 1})
+    check("an id with a path separator is not written", os.listdir(status), [sid + ".waiting"])
+    plugin.write_wait_state(sid, None)
+    check("None removes the file", os.path.exists(path), False)
+    plugin.write_wait_state(sid, None)
+    check("removing a missing file is fine", os.path.exists(path), False)
+    plugin.STATUS_DIR = os.path.join(status, "no-such-dir")
+    plugin.write_wait_state(sid, {"turn": 1, "last_pending": 1})
+    check("a failed write is ignored", os.path.exists(plugin.STATUS_DIR), False)
+    plugin.prune_wait_states({"x"})
+    check("pruning a missing folder is fine", os.path.exists(plugin.STATUS_DIR), False)
+    plugin.STATUS_DIR = status
+    # pruning: the file of a session whose record is gone is removed, others stay
+    for name in ("live", "gone"):
+        plugin.write_wait_state(name, {"turn": 1, "last_pending": 1})
+    other = os.path.join(status, "gone.json")
+    with open(other, "w") as fh:
+        fh.write("{}")
+    plugin.prune_wait_states({"live"})
+    check("record gone: its state file is removed", sorted(os.listdir(status)), ["gone.json", "live.waiting"])
+finally:
+    plugin.STATUS_DIR = real_status
+
+# end to end: the menu for a finished session that was waiting
+e2e = tempfile.mkdtemp()
+try:
+    # the plugin accepts only a live `claude` process, so the run stubs the
+    # process checks and drives main() in-process against a throwaway folder
+    mod_spec = importlib.util.spec_from_file_location("claude_sessions_e2e", sys.argv[1])
+    m = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(m)
+    m.STATUS_DIR = e2e
+    m.is_alive = lambda pid, procs: True
+    m.live_pids = lambda: {}
+    m.background_counts = lambda: {}
+    m.session_label = lambda rec: "e2e"
+    import io, contextlib
+    def menu():
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            m.main()
+        return buf.getvalue().splitlines()
+    sid = "e2e-1"
+    rec_path = os.path.join(e2e, sid + ".json")
+    wait_path = os.path.join(e2e, sid + ".waiting")
+    now = time.time()
+    def put(main, stopped_at, agents=0):
+        r = {"session_id": sid, "pid": 1, "state": "subagents" if agents else main, "main": main,
+             "subagents": agents, "agents": {"a": {"type": "x", "since": now, "seen": now}} if agents else {},
+             "state_since": now - 300, "updated_at": now, "stopped_at": stopped_at}
+        with open(rec_path, "w") as fh:
+            json.dump(r, fh)
+    def row():
+        return [l for l in menu() if "e2e" in l][0]
+    put("done", 100, agents=1)
+    r1 = row()
+    results = []
+    results.append(("waiting on a subagent shows busy", "⏳" in r1 and "waiting on 1 subagent" in r1))
+    results.append(("the state file was written", os.path.exists(wait_path)))
+    put("done", 100)
+    results.append(("work ended: busy, work just ended", "work it was waiting on just ended" in row()))
+    st = json.load(open(wait_path))
+    st["idle_since"] = now - 500
+    json.dump(st, open(wait_path, "w"))
+    results.append(("after the grace period: stuck", "🟡" in row() and "was waiting, nothing woke it" in row()))
+    put("done", 200)
+    results.append(("a new turn ended: finished", "🟢" in row() and "finished" in row()))
+    results.append(("a new turn ended: state file removed", not os.path.exists(wait_path)))
+    put("done", 200, agents=1); row()
+    results.append(("waiting again: state file written", os.path.exists(wait_path)))
+    os.unlink(rec_path)
+    menu()
+    results.append(("record gone: state file removed", not os.path.exists(wait_path)))
+    for name, ok in results:
+        if ok:
+            print("PASS: menu: %s" % name)
+        else:
+            bad += 1
+            print("FAIL: menu: %s" % name)
+finally:
+    pass
+
 home = tempfile.mkdtemp()
 os.makedirs(os.path.join(home, ".claude", "projects", "-p"))
 real_home = plugin.HOME
-plugin.HOME = home
-def entry(text=None, tool=False, side=False):
-    content = []
-    if text is not None:
-        content.append({"type": "text", "text": text})
-    if tool:
-        content.append({"type": "tool_use", "name": "Bash", "input": {}})
-    return {"type": "assistant", "isSidechain": side, "message": {"content": content}}
-try:
-    for name, lines, want in [
-        ("reply ends with the wait line",    [entry("Waiting on #954.\n\n🔄 Waiting")],                     True),
-        ("reply is the wait line alone",     [entry("🔄 Waiting\n")],                                      True),
-        ("reply is a finished report",       [entry("🔄 Waiting"), entry("Merged.\n\n✅ Done")],           False),
-        ("wait line mid-reply only",         [entry("🔄 Waiting was wrong; it's done.")],                  False),
-        ("tool-only entry after the reply",  [entry("🔄 Waiting"), entry(tool=True)],                       True),
-        ("sidechain entry ignored",          [entry("Done."), entry("🔄 Waiting", side=True)],              False),
-        ("no transcript",                    None,                                                          False),
-    ]:
-        sid = "s-" + name.replace(" ", "-")
-        if lines is not None:
-            with open(os.path.join(home, ".claude", "projects", "-p", sid + ".jsonl"), "w") as fh:
-                for l in lines:
-                    fh.write(json.dumps(l, ensure_ascii=False, separators=(",", ":")) + "\n")
-                fh.write("not json\n")
-        got = plugin.says_waiting(sid)
-        if got == want:
-            print("PASS: says_waiting: %s" % name)
-        else:
-            bad += 1
-            print("FAIL: says_waiting: %s" % name)
-            print("      expected %r got %r" % (want, got))
-finally:
-    plugin.HOME = real_home
+
+def entry(text):
+    return {"type": "assistant", "isSidechain": False,
+            "message": {"content": [{"type": "text", "text": text}]}}
 
 # scheduled_count reads pending wakeups and cron jobs from the transcript
 import datetime
@@ -517,6 +676,9 @@ print(("PASS" if ok else "FAIL") + ": background_counts counts snapshot children
 if not ok:
     print("      got %r" % (counts,))
 bad += 0 if ok else 1
+import shutil
+for d in (home, e2e, status):
+    shutil.rmtree(d, ignore_errors=True)
 sys.exit(1 if bad else 0)
 PYEOF
 )"

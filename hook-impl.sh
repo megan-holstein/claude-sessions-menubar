@@ -232,6 +232,9 @@ printf '%s' "$payload" | "$JQ" -c \
     then . + {message: "Claude needs your permission to use \($p.tool_name // "a tool")",
               notification_type: "permission_prompt"}
     else . end
+  # the time the main loop last ended a turn; the plugin tells one turn from
+  # the next by it (only the main loop emits Stop)
+  | if $ev == "Stop" then . + {stopped_at: $t} else . end
   # a stale prompt string outliving the prompt is worse than none
   | if .state != "needs_input" then del(.message, .notification_type) else . end
 ' > "$tmp" 2>/dev/null && mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp" 2>/dev/null

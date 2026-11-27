@@ -44,7 +44,7 @@ MARK_ICON = {
 }
 LEGEND = [
     ("needs_you", "act now — a prompt or question is blocking it"),
-    ("stuck", "go look — it may be stuck: waiting on nothing that is running, or silent for an hour"),
+    ("stuck", "go look — it may be stuck: it was waiting on work that ended and nothing woke it, or it has been silent for an hour"),
     ("done", "your turn — it finished"),
     ("busy", "nothing to do yet — working, or waiting on its subagents, background tasks or a scheduled wakeup"),
     ("new", "opened, nothing asked yet"),
@@ -60,12 +60,15 @@ QUIET_AFTER = 15 * 60  # seconds of silence after which a subagent with no shell
 # child alive to explain the silence, may be hung, so it is marked stuck.
 SILENT_AFTER = 60 * 60
 
-# Reply endings that mean "this turn ended to wait". A finished session whose
-# last main-loop reply ends with one, while no subagent, background task or
-# scheduled wakeup is alive, is waiting on something that will never wake it,
-# so it is marked stuck.
-# Matches the wait line this machine's instructions require; edit for yours.
-WAIT_MARKERS = ("🔄 Waiting",)
+# A finished session that was waiting on a subagent, a background task or a
+# scheduled wakeup is woken by Claude Code when that work ends. The plugin
+# remembers each such session in a `<session_id>.waiting` file beside the
+# records. When the work has ended and no new turn has started, the row reads
+# busy for this many seconds, since the wake arrives a few seconds after the
+# work ends, and stuck after that.
+WAKE_GRACE = 120
+WAIT_SUFFIX = ".waiting"
+WAIT_REFRESH = 60  # seconds between rewrites of the state's "last pending" time
 
 # Scheduled wakeups (ScheduleWakeup, CronCreate) live only in the session's
 # memory, so scheduled_count reads them from the transcript.
@@ -170,16 +173,75 @@ def _last_event(rec):
         return None
 
 
-def classify(rec, bg_count=0, now=None, says_waiting=False, scheduled=0):
+def pending_work(rec, bg_count=0, now=None, scheduled=0):
+    """What a finished session is waiting on, as phrases like "2 subagents";
+    empty when nothing of its own is alive."""
+    now = time.time() if now is None else now
+    bg = _count(bg_count)
+    sched = _count(scheduled)
+    n_sub = _live_subagents(rec, bg, now)
+    waits = []
+    if n_sub:
+        waits.append(_plural(n_sub, "subagent"))
+    if bg:
+        waits.append(_plural(bg, "background task"))
+    if sched:
+        waits.append(_plural(sched, "scheduled wakeup"))
+    return waits
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def wait_state_applies(rec, wait_state):
+    """True when `wait_state` describes the turn the record's main loop last
+    ended: the session was seen waiting after that turn, and no new turn has
+    ended since. A turn is identified by the record's `stopped_at`."""
+    return (isinstance(wait_state, dict)
+            and (rec.get("main") or rec.get("state")) == "done"
+            and wait_state.get("turn") == rec.get("stopped_at")
+            and _number(wait_state.get("last_pending")))
+
+
+def next_wait_state(rec, waits, now, prev):
+    """The wait state to keep after this run, or None for no state.
+
+    A finished session with work pending records its turn and the time work
+    was last seen pending. A finished session with nothing pending keeps a
+    state that still applies and adds `idle_since`, the first run that saw
+    nothing pending. Any other session, a working one or one whose turn
+    changed, keeps no state."""
+    if (rec.get("main") or rec.get("state")) != "done":
+        return None
+    if waits:
+        if (wait_state_applies(rec, prev) and "idle_since" not in prev
+                and 0 <= now - prev["last_pending"] < WAIT_REFRESH):
+            return prev
+        return {"turn": rec.get("stopped_at"), "last_pending": now}
+    if wait_state_applies(rec, prev):
+        out = {"turn": prev["turn"], "last_pending": prev["last_pending"]}
+        since = prev.get("idle_since")
+        out["idle_since"] = since if _number(since) else now
+        return out
+    return None
+
+
+def classify(rec, bg_count=0, now=None, scheduled=0, wait_state=None):
     """Decide the mark for one session record.
 
     Returns (mark_key, icon, text). `bg_count` is the number of background
     tasks the session's `claude` process holds; `scheduled` is the number of
     pending scheduled wakeups. Both change the mark only when the main loop is
     done or idle, because a foreground Bash call is normal while the main loop
-    works. `says_waiting` is True when the main loop's last reply ends with a
-    WAIT_MARKERS line; with nothing live the session is stuck, since nothing
-    will wake it but you.
+    works.
+
+    `wait_state` is the remembered state of a finished session that was seen
+    waiting (see `next_wait_state`). When it applies and nothing is pending,
+    the work the session waited on has ended and no new turn started. Claude
+    Code wakes a session when that work ends, so for WAKE_GRACE seconds after
+    the first run that saw nothing pending the session is busy, and after that
+    it is stuck: nothing woke it.
 
     A session that is busy with no shell child alive and no hook event for
     SILENT_AFTER is stuck too. A background task or a schedule explains
@@ -187,7 +249,6 @@ def classify(rec, bg_count=0, now=None, says_waiting=False, scheduled=0):
     state = rec.get("state")
     main = rec.get("main") or state
     bg = _count(bg_count)
-    sched = _count(scheduled)
     now = time.time() if now is None else now
     n_sub = _live_subagents(rec, bg, now)
     last = _last_event(rec)
@@ -196,19 +257,18 @@ def classify(rec, bg_count=0, now=None, says_waiting=False, scheduled=0):
     if main == "needs_input" or state == "needs_input":
         key, text = "needs_you", "needs your answer"
     elif main in ("done", "idle"):
-        waits = []
-        if n_sub:
-            waits.append(_plural(n_sub, "subagent"))
-        if bg:
-            waits.append(_plural(bg, "background task"))
-        if sched:
-            waits.append(_plural(sched, "scheduled wakeup"))
+        waits = pending_work(rec, bg, now, scheduled)
         if waits:
             key, text = "busy", "waiting on " + ", ".join(waits)
-            if silent and not sched:
+            if silent and not _count(scheduled):
                 key, text = "stuck", text + ", silent " + elapsed(last, now)
-        elif main == "done" and says_waiting:
-            key, text = "stuck", "said it's waiting, nothing is running"
+        elif main == "done" and wait_state_applies(rec, wait_state):
+            since = wait_state.get("idle_since")
+            since = since if _number(since) else now
+            if now - since < WAKE_GRACE:
+                key, text = "busy", "work it was waiting on just ended"
+            else:
+                key, text = "stuck", "was waiting, nothing woke it"
         elif main == "done":
             key, text = "done", "finished"
         else:
@@ -271,6 +331,64 @@ def _unlink(path):
         os.unlink(path)
     except OSError:
         pass
+
+
+def _wait_path(session_id):
+    """Path of a session's wait-state file, or None for an id that is not a
+    plain uuid-like name (the hook rejects any other)."""
+    sid = str(session_id or "")
+    if not sid or any(not (c.isalnum() or c in "_-") for c in sid):
+        return None
+    return os.path.join(STATUS_DIR, sid + WAIT_SUFFIX)
+
+
+def read_wait_state(session_id):
+    """The remembered wait state, or None when the file is missing,
+    unreadable or malformed."""
+    path = _wait_path(session_id)
+    if not path:
+        return None
+    try:
+        with open(path) as fh:
+            state = json.load(fh)
+        if not isinstance(state, dict) or not _number(state.get("last_pending")):
+            return None
+        if state.get("turn") is not None and not _number(state.get("turn")):
+            return None
+        if "idle_since" in state and not _number(state["idle_since"]):
+            return None
+        return state
+    except Exception:
+        return None
+
+
+def write_wait_state(session_id, state):
+    """Store `state`, or remove the file when `state` is None. Failures are
+    ignored: the next run writes it again."""
+    path = _wait_path(session_id)
+    if not path:
+        return
+    if state is None:
+        _unlink(path)
+        return
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, path)
+    except Exception:
+        _unlink(tmp)
+
+
+def prune_wait_states(live_ids):
+    """Remove the wait-state file of every session without a live record."""
+    try:
+        names = os.listdir(STATUS_DIR)
+    except OSError:
+        return
+    for name in names:
+        if name.endswith(WAIT_SUFFIX) and name[:-len(WAIT_SUFFIX)] not in live_ids:
+            _unlink(os.path.join(STATUS_DIR, name))
 
 
 def elapsed(since, now=None):
@@ -388,48 +506,6 @@ def _transcript_path(session_id):
 def _transcript_title(session_id):
     path = _transcript_path(session_id)
     return _last_ai_title(path) if path else None
-
-
-def _last_reply_text(lines):
-    """Text of the last main-loop assistant entry that carries text, or None."""
-    marker = b'"assistant"'
-    text = None
-    for line in lines:
-        if marker not in line:
-            continue
-        try:
-            rec = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(rec, dict) or rec.get("type") != "assistant" or rec.get("isSidechain"):
-            continue
-        content = (rec.get("message") or {}).get("content")
-        if not isinstance(content, list):
-            continue
-        parts = [b.get("text") for b in content
-                 if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
-        if parts:
-            text = "\n".join(str(t) for t in parts)
-    return text
-
-
-def says_waiting(session_id):
-    """True when the main loop's last reply ends with a WAIT_MARKERS line.
-    Reads only the transcript's tail; any failure is False."""
-    TAIL = 256 * 1024
-    path = _transcript_path(session_id)
-    if not path:
-        return False
-    try:
-        size = os.path.getsize(path)
-        with open(path, "rb") as fh:
-            if size > TAIL:
-                fh.seek(size - TAIL)
-                fh.readline()
-            text = _last_reply_text(fh)
-    except Exception:
-        return False
-    return bool(text) and text.rstrip().endswith(WAIT_MARKERS)
 
 
 def _chunked_lines(fh):
@@ -569,10 +645,12 @@ def session_label(rec):
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--clear":
-        load(prune_only=True)
+        prune_wait_states({r.get("session_id") for r in load(prune_only=True)})
         return
 
     sessions = load()
+    prune_wait_states({r.get("session_id") for r in sessions})
+    now = time.time()
     bg = background_counts()
 
     rows = []
@@ -582,12 +660,16 @@ def main():
         except (TypeError, ValueError):
             pid = 0
         n_bg = bg.get(pid, 0)
-        verdict = classify(rec, n_bg)
-        # only a 🟢 row can change, so only its transcript is read
-        if verdict[0] == "done":
-            sid = rec.get("session_id")
-            verdict = classify(rec, n_bg, says_waiting=says_waiting(sid),
-                               scheduled=scheduled_count(sid))
+        sid = rec.get("session_id")
+        verdict = classify(rec, n_bg, now=now)
+        # only a 🟢 row can wait on a schedule, so only its transcript is read
+        sched = scheduled_count(sid, now) if verdict[0] == "done" else 0
+        prev = read_wait_state(sid)
+        verdict = classify(rec, n_bg, now=now, scheduled=sched, wait_state=prev)
+        if verdict[0] != "needs_you":
+            new = next_wait_state(rec, pending_work(rec, n_bg, now, sched), now, prev)
+            if new != prev:
+                write_wait_state(sid, new)
         rows.append((rec, n_bg) + verdict)
 
     # ---- menu bar title ---------------------------------------------------
